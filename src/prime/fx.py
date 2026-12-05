@@ -5,14 +5,17 @@ import sqlite3
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal, DecimalException
+from email.utils import parsedate_to_datetime
+from math import ceil
 
 import requests
 
 URL = "https://www.cbr.ru/scripts/XML_daily.asp"
 ATTEMPTS = 3
 TIMEOUT = (3, 10)
+MAX_RETRY_WAIT = 30
 log = logging.getLogger(__name__)
 
 
@@ -26,6 +29,25 @@ class Rate:
 
 class RateError(Exception):
     """Курс за день получить не удалось."""
+
+
+def retry_after_seconds(header: str) -> int | None:
+    header = header.strip()
+    if not header:
+        return None
+    if header.isascii() and header.isdecimal():
+        digits = header.lstrip("0")
+        if len(digits) > len(str(MAX_RETRY_WAIT)):
+            return MAX_RETRY_WAIT + 1
+        return int(digits or "0")
+
+    try:
+        retry_at = parsedate_to_datetime(header)
+    except ValueError:
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return max(0, ceil((retry_at - datetime.now(timezone.utc)).total_seconds()))
 
 
 def fetch_xml(day: date) -> bytes:
@@ -48,12 +70,15 @@ def fetch_xml(day: date) -> bytes:
             reason = f"HTTP {status}"
             if status != 429 and not 500 <= status < 600:
                 raise RateError(reason)
-            retry_after = response.headers.get("Retry-After", "")
-            if retry_after.isascii() and retry_after.isdecimal() and len(retry_after) <= 6:
-                wait = int(retry_after)
+            if attempt < ATTEMPTS:
+                retry_after = retry_after_seconds(response.headers.get("Retry-After", ""))
+                if retry_after is not None:
+                    wait = retry_after
 
         if attempt == ATTEMPTS:
             raise RateError(f"{reason}, попыток: {attempt}")
+        if wait > MAX_RETRY_WAIT:
+            raise RateError(f"{reason}: Retry-After превышает {MAX_RETRY_WAIT} с")
         log.warning("ЦБ %s: попытка %d, %s. Повтор через %d с", day, attempt, reason, wait)
         time.sleep(wait)
 

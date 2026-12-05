@@ -1,4 +1,4 @@
-"""Четыре проверки работы с ЦБ на локальной базе курсов."""
+"""Проверки работы с ЦБ на локальной базе курсов."""
 
 import sqlite3
 import unittest
@@ -23,11 +23,13 @@ class WeeklyReportTest(unittest.TestCase):
         self.day = self.week.start
         self.payments = fill_week(self.week, [(self.day, 3, 2, 12500)])
 
-    def run_report(self, status=None):
+    def run_report(self, status=None, retry_after=None):
         def fake_get(_url, *, params, timeout):
             requested = datetime.strptime(params["date_req"], "%d/%m/%Y").date()
             response = Response()
             response.status_code = status if status and requested == self.day else 200
+            if response.status_code == 503 and retry_after is not None:
+                response.headers["Retry-After"] = retry_after
             rate_date = "31.05.2025" if requested == self.day else requested.strftime("%d.%m.%Y")
             response._content = (
                 f'<ValCurs Date="{rate_date}"><Valute><CharCode>CNY</CharCode>'
@@ -62,6 +64,22 @@ class WeeklyReportTest(unittest.TestCase):
         self.assertEqual(requested, [])
         self.assertEqual(cached, complete)
         self.assertEqual(self.count_rates(), 7)
+
+    def test_retry_after_above_limit_skips_rate(self):
+        for retry_after in ("999999", "Wed, 01 Jan 2099 00:00:00 GMT"):
+            with self.subTest(retry_after=retry_after):
+                self.rates_db.unlink(missing_ok=True)
+                report, requested = self.run_report(503, retry_after)
+
+                self.assertEqual(len(report.splitlines()[2:]), 7)
+                self.assertIn(
+                    f"| {self.day} | 3 | 2 | 12500 | CNY |  |  |  | HTTP 503: "
+                    "Retry-After превышает 30 с |",
+                    report,
+                )
+                self.assertEqual(requested.count(self.day.strftime("%d/%m/%Y")), 1)
+                self.assertEqual(len(requested), 7)
+                self.assertEqual(self.count_rates(), 6)
 
     def test_403_is_not_retried(self):
         report, requested = self.run_report(403)
